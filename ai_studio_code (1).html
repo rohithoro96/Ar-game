@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Gesture Shooter - Fixed</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.158.0/three.min.js"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        #video-container { position: absolute; width: 100%; height: 100%; transform: scaleX(-1); z-index: 1; }
+        video { width: 100%; height: 100%; object-fit: cover; opacity: 0.5; }
+        canvas { position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
+        
+        #overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.85); display: flex; flex-direction: column;
+            justify-content: center; align-items: center; z-index: 100; color: #00ffcc;
+            text-align: center; padding: 20px;
+        }
+
+        button {
+            padding: 15px 40px; font-size: 20px; background: #00ffcc; border: none;
+            border-radius: 30px; cursor: pointer; font-weight: bold; margin-top: 20px;
+            transition: transform 0.2s;
+        }
+        button:hover { transform: scale(1.1); background: #fff; }
+        
+        #status { font-size: 14px; margin-top: 15px; color: #888; max-width: 400px; }
+        #ui {
+            position: absolute; width: 100%; top: 20px; z-index: 10;
+            text-align: center; color: white; font-size: 28px; font-weight: bold;
+            text-shadow: 0 0 10px rgba(0,255,204,0.5); pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>GESTURE SHOOTER</h1>
+        <p>1. Use index finger to aim.<br>2. Pull thumb down to shoot.</p>
+        <button id="start-btn">ALLOW CAMERA & START</button>
+        <div id="status">Waiting for model to load...</div>
+    </div>
+
+    <div id="video-container">
+        <video id="input_video" playsinline></video>
+    </div>
+    
+    <div id="ui">SCORE: <span id="score">0</span></div>
+
+    <script>
+        const MAX_DISCS = 4;
+        const AIM_ASSIST_RADIUS = 1.8;
+        let score = 0;
+        let thumbWasUp = false;
+        let gameActive = false;
+
+        // --- THREE.JS SCENE ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2));
+
+        const crosshair = new THREE.Mesh(
+            new THREE.RingGeometry(0.06, 0.1, 32),
+            new THREE.MeshBasicMaterial({ color: 0x00ffcc, side: THREE.DoubleSide })
+        );
+        scene.add(crosshair);
+
+        const laser = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,-1)]),
+            new THREE.LineBasicMaterial({ color: 0x00ffcc, transparent: true, opacity: 0.5 })
+        );
+        scene.add(laser);
+
+        const discs = [];
+        const floatingTexts = [];
+
+        // --- PROCEDURAL AUDIO ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSfx(freq, type, duration) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            osc.type = type;
+            osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + duration);
+            g.gain.setValueAtTime(0.2, audioCtx.currentTime);
+            g.gain.linearRampToValueAtTime(0, audioCtx.currentTime + duration);
+            osc.connect(g); g.connect(audioCtx.destination);
+            osc.start(); osc.stop(audioCtx.currentTime + duration);
+        }
+
+        // --- GAMEPLAY FUNCTIONS ---
+        function spawnDisc() {
+            const disc = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.5, 0.5, 0.1, 16),
+                new THREE.MeshPhongMaterial({ color: 0xff0066, emissive: 0x330011 })
+            );
+            const side = Math.random() > 0.5 ? 1 : -1;
+            disc.position.set(side * 15, (Math.random() - 0.5) * 10, -15 - Math.random() * 5);
+            disc.rotation.x = Math.PI / 2;
+            disc.velocity = new THREE.Vector3(-disc.position.x * 0.006, -disc.position.y * 0.006, 0.04);
+            scene.add(disc);
+            discs.push(disc);
+        }
+
+        function createVFX(msg, pos, color) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 128; canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = color; ctx.font = 'bold 40px Arial'; ctx.fillText(msg, 10, 45);
+            const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas) }));
+            sprite.position.copy(pos);
+            scene.add(sprite);
+            floatingTexts.push({ obj: sprite, life: 1.0 });
+        }
+
+        function shoot(pos) {
+            let hit = false;
+            for (let i = discs.length - 1; i >= 0; i--) {
+                if (pos.distanceTo(discs[i].position) < 1.2) {
+                    playSfx(400, 'square', 0.1);
+                    createVFX("HIT!", discs[i].position, "#00ffcc");
+                    scene.remove(discs[i]); discs.splice(i, 1);
+                    score += 100; document.getElementById('score').innerText = score;
+                    spawnDisc(); hit = true; break;
+                }
+            }
+            if (!hit) {
+                playSfx(150, 'sine', 0.2);
+                createVFX("MISS", pos, "#ff3333");
+            }
+        }
+
+        // --- MEDIAPIPE ---
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`
+        });
+
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7 });
+        hands.onResults(results => {
+            if (!gameActive || !results.multiHandLandmarks?.length) return;
+            try {
+                const lm = results.multiHandLandmarks[0];
+                const indexTip = lm[8], indexMCP = lm[5], thumbTip = lm[4];
+                
+                // Map coordinates
+                const tx = (indexTip.x - 0.5) * -22; 
+                const ty = (indexTip.y - 0.5) * -12;
+                let aimPos = new THREE.Vector3(tx, ty, -12);
+
+                // Magnetic Aim
+                discs.forEach(d => {
+                    if (new THREE.Vector2(d.position.x, d.position.y).distanceTo(new THREE.Vector2(tx, ty)) < AIM_ASSIST_RADIUS) {
+                        aimPos.lerp(d.position, 0.7);
+                    }
+                });
+
+                crosshair.position.copy(aimPos);
+                laser.geometry.setFromPoints([new THREE.Vector3(tx, ty-1, -2), aimPos]);
+
+                // Trigger Logic
+                const triggerDist = Math.hypot(thumbTip.x - indexMCP.x, thumbTip.y - indexMCP.y);
+                const isThumbUp = thumbTip.y < indexMCP.y - 0.04;
+                if (thumbWasUp && triggerDist < 0.085) {
+                    shoot(aimPos); thumbWasUp = false;
+                } else if (isThumbUp) { thumbWasUp = true; }
+            } catch(e) {}
+        });
+
+        const videoElement = document.getElementById('input_video');
+        const cameraHelper = new Camera(videoElement, {
+            onFrame: async () => { if(gameActive) await hands.send({image: videoElement}); },
+            width: 1280, height: 720
+        });
+
+        // --- BOOTSTRAP ---
+        document.getElementById('start-btn').addEventListener('click', async () => {
+            const btn = document.getElementById('start-btn');
+            btn.innerText = "INITIALIZING...";
+            btn.disabled = true;
+
+            try {
+                await cameraHelper.start();
+                document.getElementById('overlay').style.display = 'none';
+                gameActive = true;
+                for(let i=0; i<MAX_DISCS; i++) spawnDisc();
+                animate();
+            } catch (err) {
+                document.getElementById('status').innerHTML = 
+                    `<b style="color:red">ERROR:</b> Camera denied.<br>Please ensure you are using <b>http://localhost</b> or <b>HTTPS</b>.`;
+                btn.innerText = "RETRY"; btn.disabled = false;
+            }
+        });
+
+        function animate() {
+            requestAnimationFrame(animate);
+            discs.forEach((d, i) => {
+                d.position.add(d.velocity);
+                d.rotation.y += 0.1;
+                if (d.position.z > 2 || Math.abs(d.position.x) > 22) {
+                    scene.remove(d); discs.splice(i, 1); spawnDisc();
+                }
+            });
+            floatingTexts.forEach((ft, i) => {
+                ft.life -= 0.02; ft.obj.position.y += 0.03; ft.obj.material.opacity = ft.life;
+                if (ft.life <= 0) { scene.remove(ft.obj); floatingTexts.splice(i, 1); }
+            });
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Initialize status message
+        hands.initialize().then(() => {
+            document.getElementById('status').innerText = "Model Loaded. Click Start!";
+        });
+    </script>
+</body>
+</html>
